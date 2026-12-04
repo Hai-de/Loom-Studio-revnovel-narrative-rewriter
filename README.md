@@ -1,5 +1,14 @@
 # Revnovel 正文润色
 
+> **迁移说明（2026-12-04）**
+> 本扩展的 Revnovel 改写逻辑已迁移到 `extensions/js-extension-points` 的
+> “导入 Revnovel 模板”。新版本以 JS Extension Points 用户脚本运行，使用脚本级
+> 类型化设置、Secret grant、`api.credentials.use()` 和
+> `api.narrative.registerPostprocessor()`。
+>
+> 当前目录保留原生 `narrative.postprocess` 版本作为兼容实现与参考；新安装建议使用
+> JS Extension Points 模板。
+
 Loom Studio 的叙事正文后处理器。它通过通用的 `narrative.postprocess` Extension API 注册“修改正文”动作：
 
 - 自动模式关闭时（默认）：只在助手叙事消息底部显示图标按钮，点击后调用 Revnovel 并替换当前正文。
