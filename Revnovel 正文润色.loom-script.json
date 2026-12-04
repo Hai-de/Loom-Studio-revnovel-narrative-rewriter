@@ -1,0 +1,93 @@
+{
+  "format": "loom-js-extension-script",
+  "formatVersion": 1,
+  "exportedAt": "2026-12-04T17:16:27.095Z",
+  "script": {
+    "name": "Revnovel 正文润色",
+    "runtime": "server",
+    "source": "const MAX_CHUNK_CHARS = 3000\nconst BOUNDARY_SEARCH_CHARS = 300\nconst DEFAULTS = {\n  baseUrl: 'https://revnovel.org/core/v1',\n  model: '',\n  autoApply: false,\n  timeoutMs: 180_000,\n  maxChars: 30_000,\n}\n\nexport async function activate(api) {\n  const logger = api.logger.child('rewrite')\n  await api.narrative.registerPostprocessor({\n    id: 'rewrite',\n    label: '修改正文',\n    description: '通过 Revnovel 原文改写服务处理当前叙事正文',\n    orderIndex: 100,\n    async process(input) {\n      const settings = await readSettings(api)\n      if (input.mode === 'automatic' && !settings.autoApply) return undefined\n      if (input.text.length > settings.maxChars) {\n        const message = `正文超过 ${settings.maxChars} 字符，已跳过 Revnovel 改写`\n        logger.log('warn', 'Revnovel rewrite skipped: text exceeds configured limit', {\n          event: 'revnovel.rewrite.skipped',\n          data: { mode: input.mode, inputChars: input.text.length, maxChars: settings.maxChars },\n        })\n        if (input.mode === 'automatic') return { text: input.text, diagnostics: [{ message }] }\n        throw new Error(message)\n      }\n\n      try {\n        const rewritten = await api.credentials.use('apiKey', async apiKey => {\n          return await rewriteInChunks({\n            apiKey,\n            baseUrl: settings.baseUrl,\n            model: settings.model,\n            mode: input.mode,\n            text: input.text,\n            timeoutMs: settings.timeoutMs,\n            signal: input.signal,\n            logger,\n            reportProgress: input.reportProgress,\n          })\n        })\n        if (!rewritten.trim()) throw new Error('Revnovel 返回了空正文')\n        logger.log('info', 'Revnovel rewrite completed', {\n          event: 'revnovel.rewrite.completed',\n          data: { mode: input.mode, inputChars: input.text.length, outputChars: rewritten.length },\n        })\n        return { text: rewritten }\n      } catch (error) {\n        logger.log('error', 'Revnovel rewrite failed', {\n          event: 'revnovel.rewrite.failed',\n          data: { mode: input.mode, inputChars: input.text.length, error: errorMessage(error) },\n        })\n        if (input.signal.aborted || input.mode === 'manual') throw error\n        return { text: input.text, diagnostics: [{ message: `Revnovel 改写失败，已保留原文：${errorMessage(error)}` }] }\n      }\n    },\n  })\n}\n\nasync function readSettings(api) {\n  const values = await api.settings.get()\n  return {\n    baseUrl: typeof values.baseUrl === 'string' && values.baseUrl.trim() ? values.baseUrl.trim() : DEFAULTS.baseUrl,\n    model: typeof values.model === 'string' ? values.model.trim() : '',\n    autoApply: values.autoApply === true,\n    timeoutMs: typeof values.timeoutMs === 'number' && Number.isFinite(values.timeoutMs)\n      ? Math.min(300_000, Math.max(30_000, values.timeoutMs)) : DEFAULTS.timeoutMs,\n    maxChars: typeof values.maxChars === 'number' && Number.isFinite(values.maxChars)\n      ? Math.min(200_000, Math.max(1_000, values.maxChars)) : DEFAULTS.maxChars,\n  }\n}\n\nasync function rewriteInChunks(input) {\n  input.reportProgress?.({ message: '正在准备正文…' })\n  const chunks = splitRewriteText(input.text)\n  input.logger.log('info', 'Revnovel rewrite chunk plan prepared', {\n    event: 'revnovel.rewrite.chunk_plan',\n    data: {\n      mode: input.mode,\n      inputChars: input.text.length,\n      chunkCount: chunks.length,\n      chunkChars: chunks.map(chunk => chunk.text.length),\n    },\n  })\n  const rewritten = []\n  for (let index = 0; index < chunks.length; index++) {\n    if (input.signal?.aborted) throw input.signal.reason instanceof Error ? input.signal.reason : new Error('Revnovel 改写已取消')\n    const chunkNumber = index + 1\n    const segmentLabel = chunks.length === 1 ? '正文' : `第 ${chunkNumber}/${chunks.length} 段`\n    input.reportProgress?.({\n      message: `${segmentLabel}请求中…`,\n      current: chunkNumber,\n      total: chunks.length,\n    })\n    input.logger.log('info', 'Revnovel chunk request started', {\n      event: 'revnovel.rewrite.chunk_started',\n      data: { mode: input.mode, chunkIndex: chunkNumber, chunkCount: chunks.length, inputChars: chunks[index].text.length },\n    })\n    const startedAt = Date.now()\n    try {\n      const text = await rewriteText({ ...input, text: chunks[index].text })\n      if (!text.trim()) throw new Error('Revnovel 返回了空正文')\n      const durationMs = Date.now() - startedAt\n      rewritten.push(text)\n      input.logger.log('info', 'Revnovel chunk request completed', {\n        event: 'revnovel.rewrite.chunk_completed',\n        data: {\n          mode: input.mode,\n          chunkIndex: chunkNumber,\n          chunkCount: chunks.length,\n          inputChars: chunks[index].text.length,\n          outputChars: text.length,\n          durationMs,\n        },\n      })\n      input.reportProgress?.({\n        message: `${segmentLabel}完成 · ${formatDurationSeconds(durationMs)}`,\n        current: chunkNumber,\n        total: chunks.length,\n      })\n    } catch (error) {\n      if (chunks.length === 1) throw error\n      throw new Error(`第 ${chunkNumber}/${chunks.length} 段改写失败：${errorMessage(error)}`, { cause: error })\n    }\n  }\n  if (chunks.length > 1) {\n    input.reportProgress?.({ message: `正在合并 ${chunks.length} 段结果…`, current: chunks.length, total: chunks.length })\n    input.logger.log('info', 'Revnovel merging rewritten chunks', {\n      event: 'revnovel.rewrite.merging',\n      data: { mode: input.mode, chunkCount: chunks.length },\n    })\n  }\n  return joinRewrittenChunks(chunks, rewritten)\n}\n\nfunction formatDurationSeconds(durationMs) {\n  const seconds = Math.max(1, Math.round(durationMs / 1_000))\n  return seconds >= 60\n    ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`\n    : `${seconds} 秒`\n}\n\nfunction splitRewriteText(text, maxChars = MAX_CHUNK_CHARS) {\n  if (typeof text !== 'string') throw new TypeError('text must be a string')\n  if (!Number.isInteger(maxChars) || maxChars < 1) throw new TypeError('maxChars must be a positive integer')\n  if (text.length <= maxChars) return [{ text, separatorAfter: '' }]\n\n  const chunkCount = Math.ceil(text.length / maxChars)\n  const chunks = []\n  let start = 0\n  for (let index = 1; index < chunkCount; index++) {\n    const remaining = chunkCount - index\n    const ideal = Math.round((text.length * index) / chunkCount)\n    const min = Math.max(start + 1, text.length - remaining * maxChars)\n    const max = Math.min(start + maxChars, text.length - remaining)\n    const split = findSplitIndex(text, ideal, min, max)\n    let leftEnd = split\n    while (leftEnd > start && isWhitespace(text[leftEnd - 1])) leftEnd--\n    let rightStart = split\n    while (rightStart < text.length && isWhitespace(text[rightStart])) rightStart++\n    if (leftEnd <= start) {\n      leftEnd = split\n      rightStart = split\n    }\n    const chunkText = text.slice(start, leftEnd)\n    if (!chunkText.trim()) throw new Error('正文分段后出现空段')\n    chunks.push({ text: chunkText, separatorAfter: text.slice(leftEnd, rightStart) })\n    start = rightStart\n  }\n  const tail = text.slice(start)\n  if (!tail.trim()) throw new Error('正文分段后出现空段')\n  chunks.push({ text: tail, separatorAfter: '' })\n  return chunks\n}\n\nfunction findSplitIndex(text, ideal, min, max) {\n  const searchStart = Math.max(min, ideal - BOUNDARY_SEARCH_CHARS)\n  const searchEnd = Math.min(max, ideal + BOUNDARY_SEARCH_CHARS)\n  let bestIndex\n  let bestPriority = 0\n  let bestDistance = Number.POSITIVE_INFINITY\n  for (let index = searchStart; index <= searchEnd; index++) {\n    if (splitsSurrogatePair(text, index)) continue\n    const priority = boundaryPriority(text, index)\n    if (priority === 0) continue\n    const distance = Math.abs(index - ideal)\n    if (priority > bestPriority || (priority === bestPriority && distance < bestDistance)) {\n      bestIndex = index\n      bestPriority = priority\n      bestDistance = distance\n    }\n  }\n  return bestIndex ?? safeSplitIndex(text, Math.min(max, Math.max(min, ideal)), min, max)\n}\n\nfunction boundaryPriority(text, index) {\n  const paragraphTail = text.slice(Math.max(0, index - 4), index)\n  if (/\\r?\\n\\r?\\n$/.test(paragraphTail)) return 4\n  if (text[index - 1] === '\\n') return 3\n  const sentenceTail = text.slice(Math.max(0, index - 2), index)\n  if (/[。！？!?；;…][”’」』）】]?$/.test(sentenceTail)) return 2\n  if (/[，,、：:]$/.test(sentenceTail)) return 1\n  if (isWhitespace(text[index - 1]) || isWhitespace(text[index])) return 1\n  return 0\n}\n\nfunction safeSplitIndex(text, index, min, max) {\n  let next = Math.min(max, Math.max(min, index))\n  if (splitsSurrogatePair(text, next)) {\n    if (next - 1 >= min) next--\n    else if (next + 1 <= max) next++\n  }\n  return next\n}\n\nfunction splitsSurrogatePair(text, index) {\n  if (index <= 0 || index >= text.length) return false\n  const before = text.charCodeAt(index - 1)\n  const after = text.charCodeAt(index)\n  return before >= 0xD800 && before <= 0xDBFF && after >= 0xDC00 && after <= 0xDFFF\n}\n\nfunction isWhitespace(char) {\n  return char !== undefined && /\\s/.test(char)\n}\n\nfunction joinRewrittenChunks(chunks, rewritten) {\n  if (chunks.length !== rewritten.length) throw new Error('Revnovel 返回的分段数量不一致')\n  let result = ''\n  for (let index = 0; index < chunks.length; index++) {\n    const text = rewritten[index].trim()\n    if (!text) {\n      throw new Error(chunks.length === 1\n        ? 'Revnovel 返回了空正文'\n        : `Revnovel 第 ${index + 1}/${chunks.length} 段返回了空正文`)\n    }\n    result += text\n    result += chunks[index].separatorAfter\n  }\n  return result\n}\n\nasync function rewriteText(input) {\n  const url = chatCompletionsUrl(input.baseUrl)\n  const body = {\n    messages: [{ role: 'user', content: input.text }],\n    stream: true,\n    ...(input.model ? { model: input.model } : {}),\n  }\n  const timeout = globalThis.AbortSignal.timeout(input.timeoutMs)\n  const signal = globalThis.AbortSignal.any([input.signal, timeout])\n  const response = await globalThis.fetch(url, {\n    method: 'POST',\n    headers: {\n      Accept: 'text/event-stream, application/json',\n      Authorization: `Bearer ${input.apiKey}`,\n      'Content-Type': 'application/json',\n    },\n    body: JSON.stringify(body),\n    redirect: 'error',\n    signal,\n  })\n  if (!response.ok) {\n    const detail = await readErrorDetail(response)\n    throw new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ''}`)\n  }\n  const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''\n  if (contentType.includes('text/event-stream')) return await readSseText(response, signal)\n  if (contentType.includes('application/json')) {\n    const data = await response.json()\n    const text = extractResponseText(data)\n    if (text !== undefined) return text\n    throw new Error('Revnovel 返回 JSON 中没有可识别的正文')\n  }\n  return await response.text()\n}\n\nfunction chatCompletionsUrl(baseUrl) {\n  const trimmed = baseUrl.replace(/\\/+$/, '')\n  return trimmed.endsWith('/chat/completions') ? trimmed : `${trimmed}/chat/completions`\n}\n\nasync function readSseText(response, signal) {\n  if (!response.body) throw new Error('Revnovel 响应没有可读取的流')\n  const reader = response.body.getReader()\n  const decoder = new globalThis.TextDecoder()\n  let buffer = ''\n  let result = ''\n  try {\n    for (;;) {\n      signal.throwIfAborted()\n      const { value, done } = await reader.read()\n      if (done) break\n      buffer += decoder.decode(value, { stream: true })\n      const lines = buffer.split(/\\r?\\n/)\n      buffer = lines.pop() ?? ''\n      for (const line of lines) {\n        const parsed = parseSseLine(line)\n        if (parsed.done) return result\n        if (parsed.text) result += parsed.text\n      }\n    }\n    buffer += decoder.decode()\n    if (buffer.trim()) {\n      const parsed = parseSseLine(buffer)\n      if (parsed.text) result += parsed.text\n    }\n    return result\n  } finally {\n    reader.releaseLock()\n  }\n}\n\nfunction parseSseLine(line) {\n  const trimmed = line.trim()\n  if (!trimmed || trimmed.startsWith(':') || trimmed.startsWith('event:') || trimmed.startsWith('id:')) return {}\n  const raw = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed\n  if (!raw) return {}\n  if (raw === '[DONE]') return { done: true }\n  let data\n  try { data = JSON.parse(raw) } catch { return {} }\n  const text = extractResponseText(data)\n  return text === undefined ? {} : { text }\n}\n\nfunction extractResponseText(data) {\n  if (typeof data === 'string') return data\n  if (!data || typeof data !== 'object' || Array.isArray(data)) return undefined\n  const choice = Array.isArray(data.choices) ? data.choices[0] : undefined\n  const delta = choice && typeof choice === 'object' ? choice.delta : undefined\n  if (delta && typeof delta === 'object' && typeof delta.content === 'string') return delta.content\n  if (choice && typeof choice === 'object' && typeof choice.text === 'string') return choice.text\n  const message = choice && typeof choice === 'object' ? choice.message : undefined\n  if (message && typeof message === 'object' && typeof message.content === 'string') return message.content\n  if (typeof data.delta === 'string') return data.delta\n  if (typeof data.text === 'string') return data.text\n  if (typeof data.content === 'string') return data.content\n  return undefined\n}\n\nasync function readErrorDetail(response) {\n  try {\n    const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''\n    const text = (await response.text()).slice(0, 1_000)\n    if (!text) return ''\n    if (contentType.includes('application/json')) {\n      const data = JSON.parse(text)\n      if (data && typeof data === 'object') {\n        const error = data.error\n        if (error && typeof error === 'object' && typeof error.message === 'string') return error.message\n        if (typeof data.message === 'string') return data.message\n        if (typeof data.detail === 'string') return data.detail\n      }\n    }\n    return text\n  } catch {\n    return ''\n  }\n}\n\nfunction errorMessage(error) {\n  return error instanceof Error ? error.message : String(error)\n}\n",
+    "capabilities": {
+      "hooks": {
+        "handle": [],
+        "define": [],
+        "invoke": []
+      },
+      "records": {
+        "read": false,
+        "write": false
+      },
+      "configs": {
+        "read": false,
+        "write": false
+      },
+      "state": {
+        "read": false,
+        "subscribe": false,
+        "write": false
+      },
+      "history": {
+        "read": false
+      },
+      "settings": {
+        "read": true
+      },
+      "credentials": {
+        "use": [
+          "apiKey"
+        ]
+      },
+      "narrative": {
+        "postprocess": true
+      }
+    },
+    "settings": [
+      {
+        "key": "apiKey",
+        "type": "secret",
+        "label": "Revnovel API Key",
+        "description": "保存在宿主 SecretStore 中，仅由脚本在调用 Revnovel 时借用。",
+        "placeholder": "sk-rw-...",
+        "required": true
+      },
+      {
+        "key": "baseUrl",
+        "type": "text",
+        "label": "原文改写 Base URL",
+        "description": "默认使用 https://revnovel.org/core/v1；脚本会请求该地址下的 /chat/completions。",
+        "default": "https://revnovel.org/core/v1"
+      },
+      {
+        "key": "model",
+        "type": "text",
+        "label": "模型（可选）",
+        "description": "留空时不发送 model 字段。",
+        "default": ""
+      },
+      {
+        "key": "autoApply",
+        "type": "boolean",
+        "label": "自动改写",
+        "description": "开启后最终叙事正文会自动经过 Revnovel 改写。",
+        "default": false
+      },
+      {
+        "key": "timeoutMs",
+        "type": "number",
+        "label": "每段超时毫秒数",
+        "default": 180000,
+        "min": 30000,
+        "max": 300000,
+        "step": 1000
+      },
+      {
+        "key": "maxChars",
+        "type": "number",
+        "label": "整篇最大正文长度",
+        "default": 30000,
+        "min": 1000,
+        "max": 200000,
+        "step": 1000
+      }
+    ]
+  }
+}
