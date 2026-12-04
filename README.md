@@ -1,0 +1,66 @@
+# Revnovel 正文润色
+
+Loom Studio 的叙事正文后处理器。它通过通用的 `narrative.postprocess` Extension API 注册“修改正文”动作：
+
+- 自动模式关闭时（默认）：只在助手叙事消息底部显示图标按钮，点击后调用 Revnovel 并替换当前正文。
+- 长正文按云端单次 3000 字符上限自动分段，优先在段落、换行或句末标点附近切开，并按顺序合并结果。
+- 自动模式开启时：最终叙事的自然语言正文在正式 Transcript / Narrative Node 提交前经过 Revnovel 改写。
+- 只处理叙事正文，不处理 reasoning、工具参数、工具结果、讨论回复或 State 数据。
+- 任何自动改写失败都会保留原文并记录诊断；手动改写失败会保留原文，并通过 Loom Studio 统一的红色通知显示错误。
+
+## 安装与启用
+
+1. 将此目录安装为全局扩展。
+2. 在扩展设置中填写 Revnovel API Key。凭证由 Loom Studio SecretStore 托管，不会进入普通扩展配置，也不会回显到客户端。
+3. 启用 Server 模块，并在目标 Timeline 的扩展采用设置中启用本扩展。
+4. 默认 `自动改写` 关闭；打开后会改写后续叙事最终稿。
+
+## Revnovel 请求
+
+插件请求：
+
+```text
+POST {baseUrl}/chat/completions
+Authorization: Bearer sk-rw-...
+Content-Type: application/json
+```
+
+默认 `baseUrl` 为 `https://revnovel.org/core/v1`。请求只包含原文和流式协议所需字段，不拼 system prompt、INSTRUCTION、JEV 分数或写作提示：
+
+```json
+{
+  "messages": [{ "role": "user", "content": "原文" }],
+  "stream": true
+}
+```
+
+“模型（可选）”留空时请求不发送 `model`。插件解析 OpenAI-compatible SSE 的文本增量；非流式 JSON 响应也会尝试读取常见正文字段。
+
+## 长正文分段
+
+Revnovel 单次最多接收 3000 个 UTF-16 字符。插件使用均衡分段，而不是固定每 3000 字切一刀：
+
+- `3000` 字以内：1 段。
+- `3001–6000` 字：2 段，基本对半。
+- 更长正文：`ceil(总长度 / 3000)` 段，尽量均分，控制请求数量。
+- 分段点优先选择空行、换行、句末标点或空格；找不到自然边界时才硬切。
+- 每段独立请求，按原顺序合并；任一段失败或返回空正文时整次改写失败，不会提交半成品。
+- 分段之间的原始空白由插件恢复，不额外添加指令或分隔标记。
+
+## 配置
+
+| 设置 | 默认值 | 说明 |
+| --- | --- | --- |
+| API Key | 未配置 | SecretStore 中的插件专用凭证 |
+| 原文改写 Base URL | `https://revnovel.org/core/v1` | 插件自动追加 `/chat/completions` |
+| 模型（可选） | 空 | 留空时不发送 `model` |
+| 自动改写 | `false` | 是否拦截最终叙事稿自动替换 |
+| 每段超时毫秒数 | `180000` | 每一段外部改写请求的最长等待时间 |
+| 整篇最大正文长度 | `30000` | 整篇正文上限，超过后不再分段发送 |
+
+## 开发验证
+
+```bash
+node --check server.js
+node --test test/*.test.js
+```

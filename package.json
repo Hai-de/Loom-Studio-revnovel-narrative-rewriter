@@ -1,0 +1,14 @@
+{
+  "name": "loomstudio-revnovel-narrative-rewriter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Loom Studio narrative postprocessor backed by the Revnovel raw-text rewrite endpoint.",
+  "scripts": {
+    "check": "node --check server.js && node --test test/*.test.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=24.22.0"
+  }
+}

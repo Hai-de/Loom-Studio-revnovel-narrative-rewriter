@@ -1,0 +1,104 @@
+{
+  "manifestVersion": 2,
+  "id": "revnovel.narrative-rewriter",
+  "version": "0.1.0",
+  "displayName": "Revnovel 正文润色",
+  "description": "调用 Revnovel 原文改写服务处理叙事正文；支持长正文分段、自动改写和消息底部手动操作。",
+  "author": "Loom Studio",
+  "tags": [
+    "narrative",
+    "rewrite",
+    "revnovel"
+  ],
+  "participation": "timeline",
+  "engines": {
+    "studio": "^0.1.0"
+  },
+  "contributes": {
+    "settings": [
+      {
+        "id": "apiKey",
+        "type": "secret",
+        "label": "Revnovel API Key",
+        "description": "保存在宿主 SecretStore 中，仅由插件在调用 Revnovel 时临时借用。",
+        "group": "连接到 Revnovel",
+        "suggestedOrder": 10,
+        "scope": "global",
+        "required": true,
+        "placeholder": "sk-rw-..."
+      },
+      {
+        "id": "baseUrl",
+        "type": "text",
+        "label": "原文改写 Base URL",
+        "description": "默认使用 https://revnovel.org/core/v1；插件会请求该地址下的 /chat/completions。",
+        "group": "连接到 Revnovel",
+        "suggestedOrder": 20,
+        "scope": "global",
+        "default": "https://revnovel.org/core/v1",
+        "saveMode": "manual"
+      },
+      {
+        "id": "model",
+        "type": "text",
+        "label": "模型（可选）",
+        "description": "留空时不发送 model 字段。服务端已确定改写模型时保持为空。",
+        "group": "连接到 Revnovel",
+        "suggestedOrder": 30,
+        "scope": "global",
+        "default": "",
+        "saveMode": "manual"
+      },
+      {
+        "id": "autoApply",
+        "type": "boolean",
+        "label": "自动改写",
+        "description": "关闭时只显示消息底部的“修改正文”按钮；开启后最终叙事正文会自动经过 Revnovel 改写。",
+        "group": "行为",
+        "suggestedOrder": 40,
+        "scope": "global",
+        "default": false,
+        "saveMode": "manual"
+      },
+      {
+        "id": "timeoutMs",
+        "type": "number",
+        "label": "每段超时毫秒数",
+        "description": "每一段外部改写请求的最长等待时间；长正文分段时按段分别计时。",
+        "group": "行为",
+        "suggestedOrder": 50,
+        "scope": "global",
+        "default": 180000,
+        "min": 30000,
+        "max": 300000,
+        "step": 1000,
+        "saveMode": "manual"
+      },
+      {
+        "id": "maxChars",
+        "type": "number",
+        "label": "整篇最大正文长度",
+        "description": "整篇正文长度上限。超过后不再分段发送；未超过时按云端单段上限自动分段。",
+        "group": "行为",
+        "suggestedOrder": 60,
+        "scope": "global",
+        "default": 30000,
+        "min": 1000,
+        "max": 200000,
+        "step": 1000,
+        "saveMode": "manual"
+      }
+    ]
+  },
+  "modules": [
+    {
+      "id": "server",
+      "runtime": "server",
+      "entry": "./server.js",
+      "capabilities": {
+        "narrative.postprocess": true,
+        "credentials.use": true
+      }
+    }
+  ]
+}
