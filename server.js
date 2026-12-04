@@ -10,6 +10,7 @@ const DEFAULTS = {
 }
 
 export async function activate(ctx) {
+  const logger = ctx.logger.child('rewrite')
   ctx.narrative.registerPostprocessor({
     id: 'revnovel.narrative-rewriter/rewrite',
     label: '修改正文',
@@ -20,6 +21,10 @@ export async function activate(ctx) {
       if (input.mode === 'automatic' && !settings.autoApply) return undefined
       if (input.text.length > settings.maxChars) {
         const message = `正文超过 ${settings.maxChars} 字符，已跳过 Revnovel 改写`
+        logger.log('warn', 'Revnovel rewrite skipped: text exceeds configured limit', {
+          event: 'revnovel.rewrite.skipped',
+          data: { mode: input.mode, inputChars: input.text.length, maxChars: settings.maxChars },
+        })
         if (input.mode === 'automatic') return { text: input.text, diagnostics: [{ message }] }
         throw new Error(message)
       }
@@ -30,14 +35,25 @@ export async function activate(ctx) {
             apiKey,
             baseUrl: settings.baseUrl,
             model: settings.model,
+            mode: input.mode,
             text: input.text,
             timeoutMs: settings.timeoutMs,
             signal: input.signal,
+            logger,
+            reportProgress: input.reportProgress,
           })
         })
         if (!rewritten.trim()) throw new Error('Revnovel 返回了空正文')
+        logger.log('info', 'Revnovel rewrite completed', {
+          event: 'revnovel.rewrite.completed',
+          data: { mode: input.mode, inputChars: input.text.length, outputChars: rewritten.length },
+        })
         return { text: rewritten }
       } catch (error) {
+        logger.log('error', 'Revnovel rewrite failed', {
+          event: 'revnovel.rewrite.failed',
+          data: { mode: input.mode, inputChars: input.text.length, error: errorMessage(error) },
+        })
         if (input.signal.aborted || input.mode === 'manual') throw error
         return { text: input.text, diagnostics: [{ message: `Revnovel 改写失败，已保留原文：${errorMessage(error)}` }] }
       }
@@ -63,20 +79,73 @@ async function readSettings(ctx) {
 }
 
 async function rewriteInChunks(input) {
+  input.reportProgress?.({ message: '正在准备正文…' })
   const chunks = splitRewriteText(input.text)
+  input.logger.log('info', 'Revnovel rewrite chunk plan prepared', {
+    event: 'revnovel.rewrite.chunk_plan',
+    data: {
+      mode: input.mode,
+      inputChars: input.text.length,
+      chunkCount: chunks.length,
+      chunkChars: chunks.map(chunk => chunk.text.length),
+    },
+  })
   const rewritten = []
   for (let index = 0; index < chunks.length; index++) {
     if (input.signal?.aborted) throw input.signal.reason instanceof Error ? input.signal.reason : new Error('Revnovel 改写已取消')
+    const chunkNumber = index + 1
+    const segmentLabel = chunks.length === 1 ? '正文' : `第 ${chunkNumber}/${chunks.length} 段`
+    input.reportProgress?.({
+      message: `${segmentLabel}请求中…`,
+      current: chunkNumber,
+      total: chunks.length,
+    })
+    input.logger.log('info', 'Revnovel chunk request started', {
+      event: 'revnovel.rewrite.chunk_started',
+      data: { mode: input.mode, chunkIndex: chunkNumber, chunkCount: chunks.length, inputChars: chunks[index].text.length },
+    })
+    const startedAt = Date.now()
     try {
       const text = await rewriteText({ ...input, text: chunks[index].text })
       if (!text.trim()) throw new Error('Revnovel 返回了空正文')
+      const durationMs = Date.now() - startedAt
       rewritten.push(text)
+      input.logger.log('info', 'Revnovel chunk request completed', {
+        event: 'revnovel.rewrite.chunk_completed',
+        data: {
+          mode: input.mode,
+          chunkIndex: chunkNumber,
+          chunkCount: chunks.length,
+          inputChars: chunks[index].text.length,
+          outputChars: text.length,
+          durationMs,
+        },
+      })
+      input.reportProgress?.({
+        message: `${segmentLabel}完成 · ${formatDurationSeconds(durationMs)}`,
+        current: chunkNumber,
+        total: chunks.length,
+      })
     } catch (error) {
       if (chunks.length === 1) throw error
-      throw new Error(`第 ${index + 1}/${chunks.length} 段改写失败：${errorMessage(error)}`, { cause: error })
+      throw new Error(`第 ${chunkNumber}/${chunks.length} 段改写失败：${errorMessage(error)}`, { cause: error })
     }
   }
+  if (chunks.length > 1) {
+    input.reportProgress?.({ message: `正在合并 ${chunks.length} 段结果…`, current: chunks.length, total: chunks.length })
+    input.logger.log('info', 'Revnovel merging rewritten chunks', {
+      event: 'revnovel.rewrite.merging',
+      data: { mode: input.mode, chunkCount: chunks.length },
+    })
+  }
   return joinRewrittenChunks(chunks, rewritten)
+}
+
+function formatDurationSeconds(durationMs) {
+  const seconds = Math.max(1, Math.round(durationMs / 1_000))
+  return seconds >= 60
+    ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
+    : `${seconds} 秒`
 }
 
 function splitRewriteText(text, maxChars = MAX_CHUNK_CHARS) {

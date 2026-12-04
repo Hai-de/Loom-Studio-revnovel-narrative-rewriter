@@ -13,9 +13,18 @@ function createContext(options = {}) {
     maxChars: 30_000,
     ...options.config,
   }
-  const calls = { fetch: [], credentials: [] }
+  const calls = { fetch: [], credentials: [], logs: [] }
   let postprocessor
+  const logger = {
+    child() { return logger },
+    log(level, message, fields) { calls.logs.push({ level, message, fields }) },
+    debug() {},
+    info() {},
+    warn() {},
+    error() {},
+  }
   const ctx = {
+    logger,
     narrative: {
       registerPostprocessor(processor) {
         postprocessor = processor
@@ -249,6 +258,41 @@ function hasLoneSurrogate(value) {
   }
   return false
 }
+
+test('reports staged progress and logs chunk metadata without content', async () => {
+  const { ctx, calls, postprocessor } = createContext()
+  await activate(ctx)
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    calls.fetch.push({ url, init })
+    return sseResponse([`data: {"choices":[{"delta":{"content":"改${calls.fetch.length}"}}]}\n\n`, 'data: [DONE]\n\n'])
+  }
+  const progress = []
+  try {
+    const result = await postprocessor().process({
+      mode: 'manual',
+      text: '甲'.repeat(6001),
+      target,
+      nodeId: 'node-1',
+      signal,
+      reportProgress: value => progress.push(value),
+    })
+    assert.deepEqual(result, { text: '改1改2改3' })
+    assert.deepEqual(progress[0], { message: '正在准备正文…' })
+    assert.ok(progress.some(value => value.message === '第 1/3 段请求中…' && value.current === 1 && value.total === 3))
+    assert.ok(progress.some(value => value.message.startsWith('第 1/3 段完成 · ')))
+    assert.ok(progress.some(value => value.message === '第 3/3 段请求中…' && value.current === 3 && value.total === 3))
+    assert.ok(progress.some(value => value.message === '正在合并 3 段结果…'))
+    const plan = calls.logs.find(entry => entry.fields?.event === 'revnovel.rewrite.chunk_plan')
+    assert.equal(plan.fields.data.chunkChars.length, 3)
+    assert.equal(plan.fields.data.chunkChars.reduce((total, length) => total + length, 0), 6001)
+    assert.ok(plan.fields.data.chunkChars.every(length => length <= __testing.MAX_CHUNK_CHARS))
+    assert.equal(calls.logs.filter(entry => entry.fields?.event === 'revnovel.rewrite.chunk_completed').length, 3)
+    assert.ok(!JSON.stringify(calls.logs).includes('甲甲甲'))
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
 
 test('parses common SSE delta shapes and resolves the chat completions URL', async () => {
   assert.deepEqual(__testing.parseSseLine('data: {"delta":"甲"}'), { text: '甲' })
