@@ -13,7 +13,12 @@ function createContext(options = {}) {
     maxChars: 30_000,
     ...options.config,
   }
-  const calls = { fetch: [], credentials: [], logs: [] }
+  const calls = { fetch: [], connections: [], logs: [] }
+  const connectionConfig = {
+    baseUrl: 'https://revnovel.example/core/v1',
+    model: '',
+    ...options.connectionConfig,
+  }
   let postprocessor
   const logger = {
     child() { return logger },
@@ -38,10 +43,29 @@ function createContext(options = {}) {
         },
       },
     },
-    credentials: {
+    connections: {
       async use(input, operation) {
-        calls.credentials.push(input)
-        return await operation(options.apiKey ?? 'sk-rw-test')
+        calls.connections.push(input)
+        return await operation({
+          profile: {
+            id: 'connection-1',
+            packageId: 'revnovel.narrative-rewriter',
+            connectionId: 'revnovel',
+            displayName: 'Revnovel',
+            config: connectionConfig,
+            credentialConfigured: true,
+            authKind: 'fields',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            updatedAt: '2026-01-01T00:00:00.000Z',
+          },
+          credential: { apiKey: options.apiKey ?? 'sk-rw-test' },
+          updateCredential: async () => {},
+        })
+      },
+    },
+    network: {
+      async fetch(input, init) {
+        return await globalThis.fetch(input, init)
       },
     },
   }
@@ -104,7 +128,7 @@ test('sends only the raw user content with stream enabled and returns SSE deltas
     assert.equal(calls.fetch[0].init.headers.Authorization, 'Bearer sk-rw-test')
     const body = JSON.parse(calls.fetch[0].init.body)
     assert.deepEqual(body, { messages: [{ role: 'user', content: '原稿正文' }], stream: true })
-    assert.deepEqual(calls.credentials[0], { key: 'apiKey', scope: { kind: 'global' } })
+    assert.deepEqual(calls.connections[0], { connectionId: 'revnovel' })
   } finally {
     globalThis.fetch = originalFetch
   }
@@ -214,7 +238,7 @@ test('sends long text sequentially and concatenates the rewritten chunks', async
   try {
     const result = await postprocessor().process({ mode: 'manual', text, target, nodeId: 'node-1', signal })
     assert.equal(calls.fetch.length, 3)
-    assert.equal(calls.credentials.length, 1)
+    assert.equal(calls.connections.length, 1)
     assert.equal(calls.fetch.map(call => JSON.parse(call.init.body).messages[0].content).join(''), text)
     assert.deepEqual(result, { text: '改1改2改3' })
   } finally {

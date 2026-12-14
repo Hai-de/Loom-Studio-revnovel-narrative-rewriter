@@ -6,8 +6,10 @@
 > 类型化设置、Secret grant、`api.credentials.use()` 和
 > `api.narrative.registerPostprocessor()`。
 >
-> 当前目录保留原生 `narrative.postprocess` 版本作为兼容实现与参考；新安装建议使用
-> JS Extension Points 模板。
+> 当前目录的原生 `narrative.postprocess` 版本已改为使用宿主 Extension Connections：
+> API Key、Base URL 与模型保存在“模型提供商 → 扩展服务连接”中。
+> JS Extension Points 模板仍使用通用 `api.credentials.use()`；等待 main 侧动态凭证/
+> 动态 connection API 设计完成后再统一。
 
 Loom Studio 的叙事正文后处理器。它通过通用的 `narrative.postprocess` Extension API 注册“修改正文”动作：
 
@@ -21,7 +23,7 @@ Loom Studio 的叙事正文后处理器。它通过通用的 `narrative.postproc
 ## 安装与启用
 
 1. 将此目录安装为全局扩展。
-2. 在扩展设置中填写 Revnovel API Key。凭证由 Loom Studio SecretStore 托管，不会进入普通扩展配置，也不会回显到客户端。
+2. 打开“模型提供商 → 扩展服务连接”，新建 Revnovel 连接，填写 API Key、Base URL 和可选模型。凭证由 Loom Studio SecretStore 托管，不会进入普通扩展配置，也不会回显到客户端。
 3. 启用 Server 模块，并在目标 Timeline 的扩展采用设置中启用本扩展。
 4. 默认 `自动改写` 关闭；打开后会改写后续叙事最终稿。
 
@@ -60,11 +62,18 @@ Revnovel 单次最多接收 3000 个 UTF-16 字符。插件使用均衡分段，
 
 ## 配置
 
-| 设置 | 默认值 | 说明 |
+扩展服务连接：
+
+| 连接字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| API Key | 未配置 | SecretStore 中的插件专用凭证 |
+| API Key | 必须配置 | SecretStore 中的连接凭证 |
 | 原文改写 Base URL | `https://revnovel.org/core/v1` | 插件自动追加 `/chat/completions` |
 | 模型（可选） | 空 | 留空时不发送 `model` |
+
+扩展行为设置：
+
+| 设置 | 默认值 | 说明 |
+| --- | --- | --- |
 | 自动改写 | `false` | 是否拦截最终叙事稿自动替换 |
 | 每段超时毫秒数 | `180000` | 每一段外部改写请求的最长等待时间 |
 | 整篇最大正文长度 | `30000` | 整篇正文上限，超过后不再分段发送 |

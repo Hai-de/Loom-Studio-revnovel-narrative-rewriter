@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "revnovel.narrative-rewriter",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "displayName": "Revnovel 正文润色",
   "description": "调用 Revnovel 原文改写服务处理叙事正文；支持长正文分段、自动改写和消息底部手动操作。",
   "author": "Loom Studio",
@@ -16,39 +16,6 @@
   },
   "contributes": {
     "settings": [
-      {
-        "id": "apiKey",
-        "type": "secret",
-        "label": "Revnovel API Key",
-        "description": "保存在宿主 SecretStore 中，仅由插件在调用 Revnovel 时临时借用。",
-        "group": "连接到 Revnovel",
-        "suggestedOrder": 10,
-        "scope": "global",
-        "required": true,
-        "placeholder": "sk-rw-..."
-      },
-      {
-        "id": "baseUrl",
-        "type": "text",
-        "label": "原文改写 Base URL",
-        "description": "默认使用 https://revnovel.org/core/v1；插件会请求该地址下的 /chat/completions。",
-        "group": "连接到 Revnovel",
-        "suggestedOrder": 20,
-        "scope": "global",
-        "default": "https://revnovel.org/core/v1",
-        "saveMode": "manual"
-      },
-      {
-        "id": "model",
-        "type": "text",
-        "label": "模型（可选）",
-        "description": "留空时不发送 model 字段。服务端已确定改写模型时保持为空。",
-        "group": "连接到 Revnovel",
-        "suggestedOrder": 30,
-        "scope": "global",
-        "default": "",
-        "saveMode": "manual"
-      },
       {
         "id": "autoApply",
         "type": "boolean",
@@ -88,6 +55,46 @@
         "step": 1000,
         "saveMode": "manual"
       }
+    ],
+    "connections": [
+      {
+        "id": "revnovel",
+        "label": "Revnovel",
+        "description": "Revnovel 原文改写服务。API Key 由宿主 SecretStore 托管，端点与模型保存在连接配置中。",
+        "category": "model-endpoint",
+        "allowMultiple": false,
+        "configFields": [
+          {
+            "id": "baseUrl",
+            "label": "Base URL",
+            "description": "插件会请求该地址下的 /chat/completions。",
+            "type": "url",
+            "required": true,
+            "defaultValue": "https://revnovel.org/core/v1",
+            "placeholder": "https://revnovel.org/core/v1"
+          },
+          {
+            "id": "model",
+            "label": "模型（可选）",
+            "description": "留空时不发送 model 字段。服务端已确定改写模型时保持为空。",
+            "type": "text",
+            "placeholder": "留空使用服务端默认模型"
+          }
+        ],
+        "auth": {
+          "kind": "fields",
+          "fields": [
+            {
+              "id": "apiKey",
+              "label": "Revnovel API Key",
+              "description": "保存在宿主 SecretStore 中，仅由插件在调用 Revnovel 时临时借用。",
+              "type": "secret",
+              "required": true,
+              "placeholder": "sk-rw-..."
+            }
+          ]
+        }
+      }
     ]
   },
   "modules": [
@@ -97,7 +104,8 @@
       "entry": "./server.js",
       "capabilities": {
         "narrative.postprocess": true,
-        "credentials.use": true
+        "connections.use": true,
+        "network.fetch": true
       }
     }
   ]

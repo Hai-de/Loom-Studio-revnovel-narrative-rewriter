@@ -1,9 +1,9 @@
 const SCOPE = { kind: 'global' }
+const CONNECTION_ID = 'revnovel'
+const DEFAULT_BASE_URL = 'https://revnovel.org/core/v1'
 const MAX_CHUNK_CHARS = 3000
 const BOUNDARY_SEARCH_CHARS = 300
 const DEFAULTS = {
-  baseUrl: 'https://revnovel.org/core/v1',
-  model: '',
   autoApply: false,
   timeoutMs: 180_000,
   maxChars: 30_000,
@@ -30,11 +30,16 @@ export async function activate(ctx) {
       }
 
       try {
-        const rewritten = await ctx.credentials.use({ key: 'apiKey', scope: SCOPE }, async apiKey => {
+        const rewritten = await ctx.connections.use({ connectionId: CONNECTION_ID }, async session => {
+          const apiKey = session.credential.apiKey
+          if (!apiKey) throw new Error('Revnovel 连接缺少 API Key，请重新配置扩展服务连接。')
+          const baseUrl = connectionText(session.profile.config.baseUrl) ?? DEFAULT_BASE_URL
+          const model = connectionText(session.profile.config.model) ?? ''
           return await rewriteInChunks({
             apiKey,
-            baseUrl: settings.baseUrl,
-            model: settings.model,
+            baseUrl,
+            model,
+            fetch: (url, init) => ctx.network.fetch(url, init),
             mode: input.mode,
             text: input.text,
             timeoutMs: settings.timeoutMs,
@@ -68,14 +73,16 @@ async function readSettings(ctx) {
     values[key] = entry?.value ?? DEFAULTS[key]
   }
   return {
-    baseUrl: typeof values.baseUrl === 'string' && values.baseUrl.trim() ? values.baseUrl.trim() : DEFAULTS.baseUrl,
-    model: typeof values.model === 'string' ? values.model.trim() : '',
     autoApply: values.autoApply === true,
     timeoutMs: typeof values.timeoutMs === 'number' && Number.isFinite(values.timeoutMs)
       ? Math.min(300_000, Math.max(30_000, values.timeoutMs)) : DEFAULTS.timeoutMs,
     maxChars: typeof values.maxChars === 'number' && Number.isFinite(values.maxChars)
       ? Math.min(200_000, Math.max(1_000, values.maxChars)) : DEFAULTS.maxChars,
   }
+}
+
+function connectionText(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined
 }
 
 async function rewriteInChunks(input) {
@@ -257,7 +264,7 @@ async function rewriteText(input) {
   }
   const timeout = globalThis.AbortSignal.timeout(input.timeoutMs)
   const signal = globalThis.AbortSignal.any([input.signal, timeout])
-  const response = await globalThis.fetch(url, {
+  const response = await input.fetch(url, {
     method: 'POST',
     headers: {
       Accept: 'text/event-stream, application/json',
