@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "revnovel.narrative-rewriter",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "displayName": "Revnovel 正文润色",
-  "description": "调用 Revnovel 原文改写服务处理叙事正文；支持长正文分段、自动改写和消息底部手动操作。",
+  "description": "调用 Revnovel Core 原文改写服务处理叙事正文；支持长正文分段、受控并发、重试、状态栏保护、自动改写和消息底部手动操作。",
   "author": "Loom Studio",
   "tags": [
     "narrative",
@@ -28,15 +28,71 @@
         "saveMode": "manual"
       },
       {
-        "id": "timeoutMs",
+        "id": "chunkChars",
         "type": "number",
-        "label": "每段超时毫秒数",
-        "description": "每一段外部改写请求的最长等待时间；长正文分段时按段分别计时。",
-        "group": "行为",
+        "label": "单段最大字符数",
+        "description": "每个改写请求最多发送的 Unicode 字符数。云端 Core API 单次上限为 20000 字，过大的单段会增加耗时。",
+        "group": "分段与并发",
         "suggestedOrder": 50,
         "scope": "global",
-        "default": 180000,
+        "default": 6000,
+        "min": 1000,
+        "max": 20000,
+        "step": 500,
+        "saveMode": "manual"
+      },
+      {
+        "id": "chunkConcurrency",
+        "type": "number",
+        "label": "分片并发数",
+        "description": "同时发送的最大分片数；结果仍按原文顺序合并。遇到限流会自动继续重试/退避。",
+        "group": "分段与并发",
+        "suggestedOrder": 60,
+        "scope": "global",
+        "default": 1,
+        "min": 1,
+        "max": 3,
+        "step": 1,
+        "saveMode": "manual"
+      },
+      {
+        "id": "retryCount",
+        "type": "number",
+        "label": "失败重试次数",
+        "description": "单段请求遇到超时、网络错误、429 或 5xx 时的额外重试次数；认证与参数错误不会重试。",
+        "group": "超时与重试",
+        "suggestedOrder": 70,
+        "scope": "global",
+        "default": 2,
+        "min": 0,
+        "max": 5,
+        "step": 1,
+        "saveMode": "manual"
+      },
+      {
+        "id": "timeoutMs",
+        "type": "number",
+        "label": "单段总超时毫秒数",
+        "description": "单次网络请求尝试的总时长上限；每次重试会重新计时。默认 300 秒，最大 600 秒。",
+        "group": "超时与重试",
+        "suggestedOrder": 80,
+        "scope": "global",
+        "default": 300000,
         "min": 30000,
+        "max": 600000,
+        "step": 1000,
+        "saveMode": "manual"
+      },
+      {
+        "id": "idleTimeoutMs",
+        "type": "number",
+        "label": "流式空闲超时毫秒数",
+        "description": "超过该时间没有收到任何响应字节（包括 SSE 保活）时中止本次尝试。",
+        "group": "超时与重试",
+        "suggestedOrder": 90,
+        "scope": "global",
+        "default": 120000,
+        "min": 15000,
         "max": 300000,
         "step": 1000,
         "saveMode": "manual"
@@ -45,14 +101,25 @@
         "id": "maxChars",
         "type": "number",
         "label": "整篇最大正文长度",
-        "description": "整篇正文长度上限。超过后不再分段发送；未超过时按云端单段上限自动分段。",
+        "description": "整篇正文长度上限。超过后不再分段发送；未超过时按“单段最大字符数”自动分段。",
         "group": "行为",
-        "suggestedOrder": 60,
+        "suggestedOrder": 100,
         "scope": "global",
         "default": 30000,
         "min": 1000,
         "max": 200000,
         "step": 1000,
+        "saveMode": "manual"
+      },
+      {
+        "id": "protectMarkup",
+        "type": "boolean",
+        "label": "保护状态栏与标记块",
+        "description": "改写前提取并保护 <scene_card>、<SUOT>、<options> 等标签块、代码块与常见寒暄前缀，只将纯正文送去改写，完成后原位拼回。",
+        "group": "行为",
+        "suggestedOrder": 110,
+        "scope": "global",
+        "default": true,
         "saveMode": "manual"
       }
     ],
@@ -60,14 +127,14 @@
       {
         "id": "revnovel",
         "label": "Revnovel",
-        "description": "Revnovel 原文改写服务。API Key 由宿主 SecretStore 托管，端点与模型保存在连接配置中。",
+        "description": "Revnovel Core 原文改写服务（/core/v1）。API Key 由宿主 SecretStore 托管，端点与模型保存在连接配置中。",
         "category": "model-endpoint",
         "allowMultiple": false,
         "configFields": [
           {
             "id": "baseUrl",
             "label": "Base URL",
-            "description": "插件会请求该地址下的 /chat/completions。",
+            "description": "请填写 https://revnovel.org/core/v1。扩展会请求其 /chat/completions 与 /models；不要填 /v1 或 /rw/v1。",
             "type": "url",
             "required": true,
             "defaultValue": "https://revnovel.org/core/v1",
@@ -75,10 +142,12 @@
           },
           {
             "id": "model",
-            "label": "模型（可选）",
-            "description": "留空时不发送 model 字段。服务端已确定改写模型时保持为空。",
+            "label": "模型",
+            "description": "推荐 rewrite4-flash/低温、rewrite4-flash/中温、rewrite4-flash/高温；留空时不发送 model。运行时会通过 /core/v1/models 校验。",
             "type": "text",
-            "placeholder": "留空使用服务端默认模型"
+            "required": false,
+            "defaultValue": "rewrite4-flash/中温",
+            "placeholder": "rewrite4-flash/中温"
           }
         ],
         "auth": {

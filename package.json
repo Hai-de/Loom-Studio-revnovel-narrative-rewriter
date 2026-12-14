@@ -1,6 +1,6 @@
 {
   "name": "loomstudio-revnovel-narrative-rewriter",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Loom Studio narrative postprocessor backed by the Revnovel raw-text rewrite endpoint.",
