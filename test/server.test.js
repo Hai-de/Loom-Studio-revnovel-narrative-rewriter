@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { activate, __testing } from '../server.js'
 
-const target = { scope: 'timeline', timelineId: 'timeline-1', branchId: 'branch-1' }
+const REQUEST = { timelineId: 'timeline-1', branchId: 'branch-1', nodeId: 'node-1' }
 const signal = new AbortController().signal
 
 function createLogger(calls) {
@@ -20,7 +20,6 @@ function createLogger(calls) {
 
 function createContext(options = {}) {
   const config = {
-    autoApply: true,
     timeoutMs: 30_000,
     idleTimeoutMs: 30_000,
     chunkChars: 6_000,
@@ -30,22 +29,23 @@ function createContext(options = {}) {
     protectMarkup: true,
     ...options.config,
   }
-  const calls = { fetch: [], connections: [], logs: [] }
+  const calls = { fetch: [], connections: [], logs: [], reads: [], edits: [], rpcRegistrations: [] }
   const logger = createLogger(calls)
   const connectionConfig = {
     baseUrl: 'https://revnovel.example/core/v1',
     model: '',
     ...options.connectionConfig,
   }
-  let postprocessor
+  const headNodeId = options.headNodeId ?? 'node-head'
+  const targetNodeId = options.nodeId ?? REQUEST.nodeId
+  const targetText = options.text ?? '甲'.repeat(60)
+  const headText = options.headText ?? targetText
+  const handlers = new Map()
+  const contextSignal = options.signal ?? signal
+
   const ctx = {
     logger,
-    narrative: {
-      registerPostprocessor(processor) {
-        postprocessor = processor
-        return { dispose() {} }
-      },
-    },
+    lifecycle: { signal: contextSignal },
     storage: {
       configs: {
         async get({ key }) {
@@ -78,12 +78,87 @@ function createContext(options = {}) {
         return await globalThis.fetch(input, init)
       },
     },
+    rpc: {
+      register(name, handler) {
+        calls.rpcRegistrations.push(name)
+        handlers.set(name, handler)
+        return { dispose() { handlers.delete(name) } }
+      },
+    },
+    timeline: {
+      async run(target, work) {
+        assert.deepEqual(target, {
+          scope: 'timeline',
+          timelineId: REQUEST.timelineId,
+          branchId: REQUEST.branchId,
+        })
+        return await work({ target: { ...target, scope: 'timeline' }, signal: contextSignal })
+      },
+    },
+    narrative: {
+      async read(input) {
+        calls.reads.push(input)
+        if (input.selection?.throughNodeId) {
+          if (options.missingTarget || input.selection.throughNodeId !== targetNodeId) {
+            return {
+              source: { timelineId: REQUEST.timelineId, branchId: REQUEST.branchId, throughNodeId: null, nodeIds: [], digest: 'target' },
+              nodes: [],
+              complete: true,
+            }
+          }
+          return {
+            source: {
+              timelineId: REQUEST.timelineId,
+              branchId: REQUEST.branchId,
+              throughNodeId: targetNodeId,
+              nodeIds: [targetNodeId],
+              digest: 'target',
+            },
+            nodes: [{ id: targetNodeId, floor: 1, parentNodeId: null, content: targetText }],
+            complete: true,
+          }
+        }
+        if (options.emptyHead) {
+          return {
+            source: { timelineId: REQUEST.timelineId, branchId: REQUEST.branchId, throughNodeId: null, nodeIds: [], digest: 'empty' },
+            nodes: [],
+            complete: true,
+          }
+        }
+        return {
+          source: {
+            timelineId: REQUEST.timelineId,
+            branchId: REQUEST.branchId,
+            throughNodeId: headNodeId,
+            nodeIds: [headNodeId],
+            digest: 'head',
+          },
+          nodes: [{ id: headNodeId, floor: 2, parentNodeId: null, content: headText }],
+          complete: true,
+        }
+      },
+      async editNode(input) {
+        calls.edits.push(input)
+        if (options.editError) throw options.editError
+        return {
+          headNodeId: options.editedHeadNodeId ?? input.expectedHeadNodeId,
+          changesetId: options.changesetId ?? 'changeset-1',
+        }
+      },
+    },
   }
   return {
     ctx,
     calls,
-    postprocessor: () => postprocessor,
+    rpc: (name = __testing.REWRITE_RPC_NAME) => handlers.get(name),
   }
+}
+
+async function registerRewrite(context) {
+  await activate(context.ctx)
+  const handler = context.rpc()
+  assert.equal(typeof handler, 'function', 'rewrite RPC should be registered')
+  return handler
 }
 
 function sseResponse(chunks) {
@@ -122,172 +197,209 @@ function hasLoneSurrogate(value) {
   return false
 }
 
-test('declares the 0.3.0 manifest contract', async () => {
+test('declares the 0.4.0 native manual rewrite manifest contract', async () => {
   const manifest = JSON.parse(await readFile(new URL('../manifest.json', import.meta.url), 'utf8'))
   assert.equal(manifest.id, 'revnovel.narrative-rewriter')
-  assert.equal(manifest.version, '0.3.0')
+  assert.equal(manifest.manifestVersion, 3)
+  assert.equal(manifest.version, '0.4.0')
   const settingIds = new Set(manifest.contributes.settings.map(setting => setting.id))
-  for (const id of ['autoApply', 'chunkChars', 'chunkConcurrency', 'retryCount', 'timeoutMs', 'idleTimeoutMs', 'maxChars', 'protectMarkup']) {
+  assert.equal(settingIds.has('autoApply'), false)
+  for (const id of ['chunkChars', 'chunkConcurrency', 'retryCount', 'timeoutMs', 'idleTimeoutMs', 'maxChars', 'protectMarkup']) {
     assert.ok(settingIds.has(id), `missing setting ${id}`)
   }
   const connection = manifest.contributes.connections.find(item => item.id === 'revnovel')
   assert.equal(connection.configFields.find(field => field.id === 'baseUrl').defaultValue, 'https://revnovel.org/core/v1')
   assert.equal(connection.configFields.find(field => field.id === 'model').defaultValue, 'rewrite4-flash/中温')
-  assert.deepEqual(manifest.modules[0].capabilities, {
-    'narrative.postprocess': true,
+
+  const server = manifest.modules.find(module => module.id === 'server')
+  assert.deepEqual(server.capabilities, {
+    'narrative.read': true,
+    'narrative.write': true,
     'connections.use': true,
     'network.fetch': true,
   })
+  assert.deepEqual(server.contributes.rpc, [{ name: __testing.REWRITE_RPC_NAME }])
+
+  const client = manifest.modules.find(module => module.id === 'client')
+  assert.equal(client.runtime, 'client')
+  assert.equal(client.entry, './client.js')
+  assert.deepEqual(client.capabilities, { 'ui.notify': true })
+  assert.deepEqual(client.contributes.commands, [{
+    id: 'revnovel.rewrite-message',
+    title: 'Revnovel 修改正文',
+    icon: 'sparkles',
+  }])
+  assert.deepEqual(client.contributes.actions, [{
+    commandId: 'revnovel.rewrite-message',
+    surface: 'narrative.message.actions',
+    suggestedOrder: 100,
+    when: { active: 'timeline', messageRole: 'assistant' },
+  }])
 })
 
-test('registers the generic narrative postprocessor metadata', async () => {
-  const { ctx, postprocessor } = createContext()
-  await activate(ctx)
-  assert.equal(postprocessor().id, 'revnovel.narrative-rewriter/rewrite')
-  assert.equal(postprocessor().label, '修改正文')
-  assert.equal(postprocessor().description, '单独使用工具处理当前叙事正文')
+test('registers the native rewrite RPC and validates request fields', async () => {
+  const context = createContext()
+  const rewrite = await registerRewrite(context)
+  assert.ok(context.calls.rpcRegistrations.includes(__testing.REWRITE_RPC_NAME))
+  await assert.rejects(() => rewrite(undefined), /timelineId, branchId, and nodeId/)
+  await assert.rejects(() => rewrite({ timelineId: '', branchId: 'b', nodeId: 'n' }), /timelineId, branchId, and nodeId/)
+  await assert.rejects(() => rewrite({ ...REQUEST, nodeId: '   ' }), /timelineId, branchId, and nodeId/)
+  assert.equal(context.calls.reads.length, 0)
 })
 
-test('automatic mode is opt-in and otherwise does not call the service', async () => {
-  const { ctx, calls, postprocessor } = createContext({ config: { autoApply: false } })
-  await activate(ctx)
-  const originalFetch = globalThis.fetch
-  globalThis.fetch = async (...args) => { calls.fetch.push(args); throw new Error('must not fetch') }
-  try {
-    const result = await postprocessor().process({ mode: 'automatic', text: '原稿', target, signal })
-    assert.equal(result, undefined)
-    assert.equal(calls.fetch.length, 0)
-  } finally {
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('sends only the raw user content with stream enabled and returns SSE deltas', async () => {
-  const { ctx, calls, postprocessor } = createContext()
-  await activate(ctx)
+test('rewrites the requested node through connections and edits it natively', async () => {
+  const text = '甲'.repeat(60)
+  const context = createContext({ text, headNodeId: 'node-head' })
   const originalFetch = globalThis.fetch
   globalThis.fetch = async (url, init) => {
-    calls.fetch.push({ url, init })
+    context.calls.fetch.push({ url: String(url), init })
     return sseResponse([
       'data: {"choices":[{"delta":{"content":"改写"}}]}\n\n',
       'data: {"choices":[{"delta":{"content":"正文"}}]}\n\n',
       'data: [DONE]\n\n',
     ])
   }
-  const text = '甲'.repeat(60)
   try {
-    const result = await postprocessor().process({ mode: 'manual', text, target, nodeId: 'node-1', signal })
-    assert.deepEqual(result, { text: '改写正文' })
-    assert.equal(calls.fetch.length, 1)
-    assert.equal(calls.fetch[0].url, 'https://revnovel.example/core/v1/chat/completions')
-    assert.equal(calls.fetch[0].init.headers.Authorization, 'Bearer sk-rw-test')
-    const body = JSON.parse(calls.fetch[0].init.body)
-    assert.deepEqual(body, { messages: [{ role: 'user', content: text }], stream: true })
-    assert.deepEqual(calls.connections[0], { connectionId: 'revnovel' })
+    const rewrite = await registerRewrite(context)
+    const result = await rewrite(REQUEST)
+    assert.deepEqual(result, {
+      nodeId: 'node-1',
+      headNodeId: 'node-head',
+      changesetId: 'changeset-1',
+      inputChars: 60,
+      outputChars: 4,
+    })
+    assert.equal(context.calls.fetch.length, 1)
+    assert.equal(context.calls.fetch[0].url, 'https://revnovel.example/core/v1/chat/completions')
+    assert.equal(context.calls.fetch[0].init.headers.Authorization, 'Bearer sk-rw-test')
+    assert.deepEqual(JSON.parse(context.calls.fetch[0].init.body), {
+      messages: [{ role: 'user', content: text }],
+      stream: true,
+    })
+    assert.deepEqual(context.calls.connections, [{ connectionId: 'revnovel' }])
+    assert.deepEqual(context.calls.reads, [
+      { selection: { kind: 'tail', count: 1 }, maxNodes: 1 },
+      { selection: { kind: 'tail', count: 1, throughNodeId: 'node-1' }, maxNodes: 1 },
+    ])
+    assert.deepEqual(context.calls.edits, [{
+      nodeId: 'node-1',
+      expectedHeadNodeId: 'node-head',
+      expectedRaw: text,
+      content: '改写正文',
+    }])
   } finally {
     globalThis.fetch = originalFetch
   }
 })
 
-test('skips text shorter than the 60 character cloud minimum without calling the service', async () => {
-  const { ctx, calls, postprocessor } = createContext()
-  await activate(ctx)
+test('rejects short text without network access or narrative edit', async () => {
+  const context = createContext({ text: '太短' })
   const originalFetch = globalThis.fetch
-  globalThis.fetch = async (...args) => { calls.fetch.push(args); throw new Error('must not fetch') }
+  globalThis.fetch = async (...args) => { context.calls.fetch.push(args); throw new Error('must not fetch') }
   try {
-    const automatic = await postprocessor().process({ mode: 'automatic', text: '太短', target, signal })
-    assert.equal(automatic.text, '太短')
-    assert.match(automatic.diagnostics[0].message, /不足 60 字/)
-    await assert.rejects(
-      () => postprocessor().process({ mode: 'manual', text: '太短', target, nodeId: 'node-1', signal }),
-      /不足 60 字/,
-    )
-    assert.equal(calls.fetch.length, 0)
-    assert.ok(calls.logs.some(entry => entry.fields?.event === 'revnovel.rewrite.skipped' && entry.fields.data.reason === 'too_short'))
+    const rewrite = await registerRewrite(context)
+    await assert.rejects(() => rewrite(REQUEST), /不足 60 字/)
+    assert.equal(context.calls.fetch.length, 0)
+    assert.equal(context.calls.edits.length, 0)
+    assert.ok(context.calls.logs.some(entry =>
+      entry.fields?.event === 'revnovel.rewrite.skipped' && entry.fields.data.reason === 'too_short'))
   } finally {
     globalThis.fetch = originalFetch
   }
 })
 
-test('rejects whole input exceeding the configured maxChars before network access', async () => {
-  const { ctx, calls, postprocessor } = createContext({ config: { maxChars: 1000 } })
-  await activate(ctx)
+test('rejects whole input exceeding configured maxChars without network access', async () => {
+  const context = createContext({ config: { maxChars: 1000 }, text: '甲'.repeat(1001) })
   const originalFetch = globalThis.fetch
-  globalThis.fetch = async (...args) => { calls.fetch.push(args); throw new Error('must not fetch') }
-  const text = '甲'.repeat(1001)
+  globalThis.fetch = async (...args) => { context.calls.fetch.push(args); throw new Error('must not fetch') }
   try {
-    const result = await postprocessor().process({ mode: 'automatic', text, target, signal })
-    assert.equal(result.text, text)
-    assert.match(result.diagnostics[0].message, /超过 1000 字符/)
-    assert.equal(calls.fetch.length, 0)
+    const rewrite = await registerRewrite(context)
+    await assert.rejects(() => rewrite(REQUEST), /超过 1000 字符/)
+    assert.equal(context.calls.fetch.length, 0)
+    assert.equal(context.calls.edits.length, 0)
   } finally {
     globalThis.fetch = originalFetch
   }
 })
 
-test('automatic failures preserve the original text and report diagnostics', async () => {
-  const { ctx, postprocessor } = createContext()
-  await activate(ctx)
+test('leaves narrative untouched when rewrite fails', async () => {
+  const context = createContext()
   const originalFetch = globalThis.fetch
   globalThis.fetch = async () => jsonResponse({ error: { message: 'bad key' } }, 401)
-  const text = '甲'.repeat(60)
   try {
-    const result = await postprocessor().process({ mode: 'automatic', text, target, signal })
-    assert.equal(result.text, text)
-    assert.match(result.diagnostics[0].message, /HTTP 401: bad key/)
+    const rewrite = await registerRewrite(context)
+    await assert.rejects(() => rewrite(REQUEST), /HTTP 401: bad key/)
+    assert.equal(context.calls.edits.length, 0)
   } finally {
     globalThis.fetch = originalFetch
   }
 })
 
-test('automatic multi-chunk failures preserve the original text with the failed chunk index', async () => {
-  const { ctx, calls, postprocessor } = createContext({ config: { chunkChars: 1000, retryCount: 0 } })
-  await activate(ctx)
+test('reports the failed chunk index and leaves narrative untouched', async () => {
+  const context = createContext({ config: { chunkChars: 1000, retryCount: 0 }, text: '甲'.repeat(1600) })
   const originalFetch = globalThis.fetch
-  const text = '甲'.repeat(1600)
   globalThis.fetch = async (url, init) => {
-    calls.fetch.push({ url, init })
-    if (calls.fetch.length === 1) return sseText('第一段')
+    context.calls.fetch.push({ url: String(url), init })
+    if (context.calls.fetch.length === 1) return sseText('第一段')
     return jsonResponse({ error: { message: 'upstream failed' } }, 500)
   }
   try {
-    const result = await postprocessor().process({ mode: 'automatic', text, target, signal })
-    assert.equal(result.text, text)
-    assert.match(result.diagnostics[0].message, /第 2\/2 段改写失败：HTTP 500: upstream failed/)
-  } finally {
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('manual failures reject so the host can show the shared error notification', async () => {
-  const { ctx, postprocessor } = createContext()
-  await activate(ctx)
-  const originalFetch = globalThis.fetch
-  globalThis.fetch = async () => jsonResponse({ error: { message: 'bad key' } }, 401)
-  try {
-    await assert.rejects(
-      () => postprocessor().process({ mode: 'manual', text: '甲'.repeat(60), target, nodeId: 'node-1', signal }),
-      /HTTP 401: bad key/,
-    )
+    const rewrite = await registerRewrite(context)
+    await assert.rejects(() => rewrite(REQUEST), /第 2\/2 段改写失败：HTTP 500: upstream failed/)
+    assert.equal(context.calls.edits.length, 0)
   } finally {
     globalThis.fetch = originalFetch
   }
 })
 
 test('maps consent_required responses to the human consent URL', async () => {
-  const { ctx, postprocessor } = createContext()
-  await activate(ctx)
+  const context = createContext()
   const originalFetch = globalThis.fetch
   globalThis.fetch = async () => jsonResponse({
     error: { message: '需要同意隐私披露声明', code: 'consent_required' },
   }, 403)
   try {
+    const rewrite = await registerRewrite(context)
     await assert.rejects(
-      () => postprocessor().process({ mode: 'manual', text: '甲'.repeat(60), target, nodeId: 'node-1', signal }),
+      () => rewrite(REQUEST),
       error => /HTTP 403/.test(error.message)
         && /https:\/\/revnovel\.org\/keys/.test(error.message)
         && /consent_required/.test(error.message),
     )
+    assert.equal(context.calls.edits.length, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('rejects missing target nodes and empty branches without network access', async () => {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => { throw new Error('must not fetch') }
+  try {
+    const missing = createContext({ missingTarget: true })
+    const missingRewrite = await registerRewrite(missing)
+    await assert.rejects(() => missingRewrite(REQUEST), /目标叙事节点不存在/)
+    assert.equal(missing.calls.fetch.length, 0)
+    assert.equal(missing.calls.edits.length, 0)
+
+    const empty = createContext({ emptyHead: true })
+    const emptyRewrite = await registerRewrite(empty)
+    await assert.rejects(() => emptyRewrite(REQUEST), /当前叙事分支为空/)
+    assert.equal(empty.calls.edits.length, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('reports a missing connection API key without network access', async () => {
+  const context = createContext({ apiKey: '' })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => { throw new Error('must not fetch') }
+  try {
+    const rewrite = await registerRewrite(context)
+    await assert.rejects(() => rewrite(REQUEST), /缺少 API Key/)
+    assert.equal(context.calls.fetch.length, 0)
+    assert.equal(context.calls.edits.length, 0)
   } finally {
     globalThis.fetch = originalFetch
   }
@@ -325,37 +437,37 @@ test('never cuts through a UTF-16 surrogate pair and counts emoji as one charact
   assert.ok(chunks.every(chunk => !hasLoneSurrogate(chunk.text) && !hasLoneSurrogate(chunk.separatorAfter)))
 })
 
-test('sends long text sequentially and concatenates the rewritten chunks', async () => {
-  const { ctx, calls, postprocessor } = createContext({ config: { chunkChars: 3000, chunkConcurrency: 1 } })
-  await activate(ctx)
-  const originalFetch = globalThis.fetch
+test('sends long text sequentially and concatenates rewritten chunks', async () => {
   const text = '甲'.repeat(6001)
+  const context = createContext({ config: { chunkChars: 3000, chunkConcurrency: 1 }, text })
+  const originalFetch = globalThis.fetch
   globalThis.fetch = async (url, init) => {
-    calls.fetch.push({ url, init })
+    context.calls.fetch.push({ url: String(url), init })
     const body = JSON.parse(init.body)
     assert.ok(__testing.countChars(body.messages[0].content) <= 3000)
-    return sseText(`改${calls.fetch.length}`)
+    return sseText(`改${context.calls.fetch.length}`)
   }
   try {
-    const result = await postprocessor().process({ mode: 'manual', text, target, nodeId: 'node-1', signal })
-    assert.equal(calls.fetch.length, 3)
-    assert.equal(calls.connections.length, 1)
-    assert.equal(calls.fetch.map(call => JSON.parse(call.init.body).messages[0].content).join(''), text)
-    assert.deepEqual(result, { text: '改1改2改3' })
+    const rewrite = await registerRewrite(context)
+    const result = await rewrite(REQUEST)
+    assert.equal(context.calls.fetch.length, 3)
+    assert.equal(context.calls.connections.length, 1)
+    assert.equal(context.calls.fetch.map(call => JSON.parse(call.init.body).messages[0].content).join(''), text)
+    assert.equal(context.calls.edits[0].content, '改1改2改3')
+    assert.equal(result.outputChars, 6)
   } finally {
     globalThis.fetch = originalFetch
   }
 })
 
 test('runs bounded concurrent chunks and still merges them in source order', async () => {
-  const { ctx, calls, postprocessor } = createContext({ config: { chunkChars: 3000, chunkConcurrency: 3 } })
-  await activate(ctx)
-  const originalFetch = globalThis.fetch
   const text = `${'甲'.repeat(2000)}${'乙'.repeat(2000)}${'丙'.repeat(2000)}丁`
+  const context = createContext({ config: { chunkChars: 3000, chunkConcurrency: 3 }, text })
+  const originalFetch = globalThis.fetch
   let active = 0
   let maxActive = 0
   globalThis.fetch = async (url, init) => {
-    calls.fetch.push({ url, init })
+    context.calls.fetch.push({ url: String(url), init })
     active++
     maxActive = Math.max(maxActive, active)
     const body = JSON.parse(init.body)
@@ -364,10 +476,11 @@ test('runs bounded concurrent chunks and still merges them in source order', asy
     return sseText(`改${body.messages[0].content[0]}`)
   }
   try {
-    const result = await postprocessor().process({ mode: 'manual', text, target, nodeId: 'node-1', signal })
-    assert.equal(calls.fetch.length, 3)
+    const rewrite = await registerRewrite(context)
+    await rewrite(REQUEST)
+    assert.equal(context.calls.fetch.length, 3)
     assert.ok(maxActive >= 2, `expected concurrent requests, maxActive=${maxActive}`)
-    assert.equal(result.text, '改甲改乙改丙')
+    assert.equal(context.calls.edits[0].content, '改甲改乙改丙')
   } finally {
     globalThis.fetch = originalFetch
   }
@@ -457,8 +570,7 @@ test('enforces idle and total request deadlines with explicit timeout errors', a
 })
 
 test('parses reasoning_content separately, tolerates keepalive/comments, and cancels early DONE streams', async () => {
-  const { ctx, postprocessor } = createContext()
-  await activate(ctx)
+  const context = createContext()
   const originalFetch = globalThis.fetch
   globalThis.fetch = async () => sseResponse([
     ': keepalive\n\n',
@@ -467,8 +579,9 @@ test('parses reasoning_content separately, tolerates keepalive/comments, and can
     'data: [DONE]\n\n',
   ])
   try {
-    const result = await postprocessor().process({ mode: 'manual', text: '甲'.repeat(60), target, nodeId: 'node-1', signal })
-    assert.deepEqual(result, { text: '正文' })
+    const rewrite = await registerRewrite(context)
+    await rewrite(REQUEST)
+    assert.equal(context.calls.edits[0].content, '正文')
   } finally {
     globalThis.fetch = originalFetch
   }
@@ -485,66 +598,59 @@ test('parses reasoning_content separately, tolerates keepalive/comments, and can
   assert.equal(cancelled, true)
 })
 
-test('raises stream error payloads instead of returning an empty body', async () => {
-  const { ctx, postprocessor } = createContext()
-  await activate(ctx)
+test('raises stream error payloads instead of editing the narrative', async () => {
+  const context = createContext()
   const originalFetch = globalThis.fetch
   globalThis.fetch = async () => sseResponse([
     'data: {"error":{"message":"boom","code":"bad_request"}}\n\n',
   ])
   try {
-    await assert.rejects(
-      () => postprocessor().process({ mode: 'manual', text: '甲'.repeat(60), target, nodeId: 'node-1', signal }),
-      /流式错误.*boom/,
-    )
+    const rewrite = await registerRewrite(context)
+    await assert.rejects(() => rewrite(REQUEST), /流式错误.*boom/)
+    assert.equal(context.calls.edits.length, 0)
   } finally {
     globalThis.fetch = originalFetch
   }
 })
 
 test('protects known markup blocks and reattaches them unchanged', async () => {
-  const { ctx, calls, postprocessor } = createContext()
-  await activate(ctx)
-  const originalFetch = globalThis.fetch
   const text = `${'甲'.repeat(70)}<scene_card>状态卡</scene_card>${'乙'.repeat(70)}<SUOT>[选项]</SUOT>`
+  const context = createContext({ text })
+  const originalFetch = globalThis.fetch
   globalThis.fetch = async (url, init) => {
-    calls.fetch.push({ url, init })
+    context.calls.fetch.push({ url: String(url), init })
     const body = JSON.parse(init.body)
     return sseText(`改${body.messages[0].content[0]}`)
   }
   try {
-    const result = await postprocessor().process({ mode: 'manual', text, target, nodeId: 'node-1', signal })
-    assert.equal(calls.fetch.length, 2)
-    const sent = calls.fetch.map(call => JSON.parse(call.init.body).messages[0].content)
+    const rewrite = await registerRewrite(context)
+    await rewrite(REQUEST)
+    assert.equal(context.calls.fetch.length, 2)
+    const sent = context.calls.fetch.map(call => JSON.parse(call.init.body).messages[0].content)
     assert.deepEqual(sent, ['甲'.repeat(70), '乙'.repeat(70)])
     assert.ok(sent.every(value => !value.includes('<scene_card>') && !value.includes('<SUOT>')))
-    assert.equal(result.text, `改甲<scene_card>状态卡</scene_card>改乙<SUOT>[选项]</SUOT>`)
+    assert.equal(context.calls.edits[0].content, `改甲<scene_card>状态卡</scene_card>改乙<SUOT>[选项]</SUOT>`)
   } finally {
     globalThis.fetch = originalFetch
   }
 })
 
-test('recognizes protected segment boundaries and skips when remaining prose is too short', async () => {
+test('recognizes protected segment boundaries and rejects markup-only input', async () => {
   const segments = __testing.splitProtectedSegments('好的，这是你需求的最终输出：\n\n```js\nconst x = 1\n```\n正文')
   assert.equal(segments[0].kind, 'protected')
   assert.match(segments[0].text, /^好的，这是你需求的最终输出/)
   assert.ok(segments[0].text.includes('```js'))
   assert.ok(segments.some(segment => segment.kind === 'text' && segment.text.includes('正文')))
 
-  const { ctx, calls, postprocessor } = createContext()
-  await activate(ctx)
-  const originalFetch = globalThis.fetch
-  globalThis.fetch = async (...args) => { calls.fetch.push(args); throw new Error('must not fetch') }
   const markupOnly = `<scene_card>${'状'.repeat(100)}</scene_card>短`
+  const context = createContext({ text: markupOnly })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (...args) => { context.calls.fetch.push(args); throw new Error('must not fetch') }
   try {
-    const automatic = await postprocessor().process({ mode: 'automatic', text: markupOnly, target, signal })
-    assert.equal(automatic.text, markupOnly)
-    assert.match(automatic.diagnostics[0].message, /可改写的纯正文不足 60 字/)
-    await assert.rejects(
-      () => postprocessor().process({ mode: 'manual', text: markupOnly, target, nodeId: 'node-1', signal }),
-      /可改写的纯正文不足 60 字/,
-    )
-    assert.equal(calls.fetch.length, 0)
+    const rewrite = await registerRewrite(context)
+    await assert.rejects(() => rewrite(REQUEST), /可改写的纯正文不足 60 字/)
+    assert.equal(context.calls.fetch.length, 0)
+    assert.equal(context.calls.edits.length, 0)
   } finally {
     globalThis.fetch = originalFetch
   }
@@ -570,53 +676,46 @@ test('validates Cloud Core endpoint paths and URL helpers', () => {
 })
 
 test('validates the configured model against /core/v1/models and does not block when models are unavailable', async () => {
-  const { ctx, calls, postprocessor } = createContext({
-    connectionConfig: { model: 'rewrite4-flash/中温' },
-  })
-  await activate(ctx)
   const originalFetch = globalThis.fetch
   const urls = []
+  const validated = createContext({ connectionConfig: { model: 'rewrite4-flash/中温' } })
   globalThis.fetch = async (url, init) => {
     urls.push(String(url))
-    calls.fetch.push({ url, init })
+    validated.calls.fetch.push({ url: String(url), init })
     if (String(url).endsWith('/models')) {
       return jsonResponse({ object: 'list', data: [{ id: 'rewrite4-flash/中温' }, { id: 'rewrite4-flash/低温' }] })
     }
     return sseText('校验通过')
   }
   try {
-    const result = await postprocessor().process({ mode: 'manual', text: '甲'.repeat(60), target, nodeId: 'node-1', signal })
-    assert.equal(result.text, '校验通过')
+    const rewrite = await registerRewrite(validated)
+    await rewrite(REQUEST)
+    assert.equal(validated.calls.edits[0].content, '校验通过')
     assert.deepEqual(urls, [
       'https://revnovel.example/core/v1/models',
       'https://revnovel.example/core/v1/chat/completions',
     ])
-    assert.equal(JSON.parse(calls.fetch[1].init.body).model, 'rewrite4-flash/中温')
+    assert.equal(JSON.parse(validated.calls.fetch[1].init.body).model, 'rewrite4-flash/中温')
   } finally {
     globalThis.fetch = originalFetch
   }
 
   const invalid = createContext({ connectionConfig: { model: 'rewrite4-flash/超温' } })
-  await activate(invalid.ctx)
-  const originalFetchInvalid = globalThis.fetch
   let invalidRequests = 0
   globalThis.fetch = async () => {
     invalidRequests++
     return jsonResponse({ data: [{ id: 'rewrite4-flash/中温' }] })
   }
   try {
-    await assert.rejects(
-      () => invalid.postprocessor().process({ mode: 'manual', text: '甲'.repeat(60), target, nodeId: 'node-1', signal }),
-      /不在 Revnovel 可用列表/,
-    )
+    const rewrite = await registerRewrite(invalid)
+    await assert.rejects(() => rewrite(REQUEST), /不在 Revnovel 可用列表/)
     assert.equal(invalidRequests, 1)
+    assert.equal(invalid.calls.edits.length, 0)
   } finally {
-    globalThis.fetch = originalFetchInvalid
+    globalThis.fetch = originalFetch
   }
 
   const unavailable = createContext({ connectionConfig: { model: 'rewrite4-flash/中温' } })
-  await activate(unavailable.ctx)
-  const originalFetchUnavailable = globalThis.fetch
   let unavailableRequests = 0
   globalThis.fetch = async (url) => {
     unavailableRequests++
@@ -624,47 +723,34 @@ test('validates the configured model against /core/v1/models and does not block 
     return sseText('仍可改写')
   }
   try {
-    const result = await unavailable.postprocessor().process({ mode: 'manual', text: '甲'.repeat(60), target, nodeId: 'node-1', signal })
-    assert.equal(result.text, '仍可改写')
+    const rewrite = await registerRewrite(unavailable)
+    await rewrite(REQUEST)
+    assert.equal(unavailable.calls.edits[0].content, '仍可改写')
     assert.equal(unavailableRequests, 2)
   } finally {
-    globalThis.fetch = originalFetchUnavailable
+    globalThis.fetch = originalFetch
   }
 })
 
-test('reports staged and streaming progress and logs metadata without content or secrets', async () => {
-  const { ctx, calls, postprocessor } = createContext({ config: { chunkChars: 3000, chunkConcurrency: 1 } })
-  await activate(ctx)
+test('logs chunk metadata without content or secrets', async () => {
+  const context = createContext({ config: { chunkChars: 3000, chunkConcurrency: 1 }, text: '甲'.repeat(6001) })
   const originalFetch = globalThis.fetch
   globalThis.fetch = async (url, init) => {
-    calls.fetch.push({ url, init })
+    context.calls.fetch.push({ url: String(url), init })
     const body = JSON.parse(init.body)
     assert.ok(__testing.countChars(body.messages[0].content) <= 3000)
-    return sseText(`改${calls.fetch.length}`)
+    return sseText(`改${context.calls.fetch.length}`)
   }
-  const progress = []
   try {
-    const result = await postprocessor().process({
-      mode: 'manual',
-      text: '甲'.repeat(6001),
-      target,
-      nodeId: 'node-1',
-      signal,
-      reportProgress: value => progress.push(value),
-    })
-    assert.deepEqual(result, { text: '改1改2改3' })
-    assert.deepEqual(progress[0], { message: '正在准备正文…' })
-    assert.ok(progress.some(value => value.message === '第 1/3 段请求中…' && value.current === 1 && value.total === 3))
-    assert.ok(progress.some(value => value.message.includes('已接收') && value.message.startsWith('第 1/3 段')))
-    assert.ok(progress.some(value => value.message.startsWith('第 1/3 段完成 · ') && value.current === 1 && value.total === 3))
-    assert.ok(progress.some(value => value.message === '第 3/3 段请求中…' && value.current === 3 && value.total === 3))
-    assert.ok(progress.some(value => value.message === '正在合并 3 段结果…' && value.current === 3 && value.total === 3))
-    const plan = calls.logs.find(entry => entry.fields?.event === 'revnovel.rewrite.chunk_plan')
+    const rewrite = await registerRewrite(context)
+    await rewrite(REQUEST)
+    assert.equal(context.calls.edits[0].content, '改1改2改3')
+    const plan = context.calls.logs.find(entry => entry.fields?.event === 'revnovel.rewrite.chunk_plan')
     assert.equal(plan.fields.data.chunkChars.length, 3)
     assert.equal(plan.fields.data.chunkChars.reduce((total, length) => total + length, 0), 6001)
     assert.ok(plan.fields.data.chunkChars.every(length => length <= 3000))
-    assert.equal(calls.logs.filter(entry => entry.fields?.event === 'revnovel.rewrite.chunk_completed').length, 3)
-    const serializedLogs = JSON.stringify(calls.logs)
+    assert.equal(context.calls.logs.filter(entry => entry.fields?.event === 'revnovel.rewrite.chunk_completed').length, 3)
+    const serializedLogs = JSON.stringify(context.calls.logs)
     assert.ok(!serializedLogs.includes('甲甲甲'))
     assert.ok(!serializedLogs.includes('sk-rw-test'))
     assert.ok(!serializedLogs.includes('改1改2'))
@@ -674,8 +760,7 @@ test('reports staged and streaming progress and logs metadata without content or
 })
 
 test('accepts line-oriented SSE data without blank event separators', async () => {
-  const { ctx, postprocessor } = createContext()
-  await activate(ctx)
+  const context = createContext()
   const originalFetch = globalThis.fetch
   globalThis.fetch = async () => sseResponse([
     'data: {"choices":[{"delta":{"content":"逐"}}]}\n',
@@ -683,8 +768,9 @@ test('accepts line-oriented SSE data without blank event separators', async () =
     'data: [DONE]\n',
   ])
   try {
-    const result = await postprocessor().process({ mode: 'manual', text: '甲'.repeat(60), target, nodeId: 'node-1', signal })
-    assert.deepEqual(result, { text: '逐行' })
+    const rewrite = await registerRewrite(context)
+    await rewrite(REQUEST)
+    assert.equal(context.calls.edits[0].content, '逐行')
   } finally {
     globalThis.fetch = originalFetch
   }

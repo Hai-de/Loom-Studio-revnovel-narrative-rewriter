@@ -1,9 +1,9 @@
 {
-  "manifestVersion": 2,
+  "manifestVersion": 3,
   "id": "revnovel.narrative-rewriter",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "displayName": "Revnovel 正文润色",
-  "description": "调用 Revnovel Core 原文改写服务处理叙事正文；支持长正文分段、受控并发、重试、状态栏保护、自动改写和消息底部手动操作。",
+  "description": "调用 Revnovel 原文改写服务手动处理叙事正文；支持长正文分段、受控并发、重试、超时与标记保护。",
   "author": "Loom Studio",
   "tags": [
     "narrative",
@@ -16,17 +16,6 @@
   },
   "contributes": {
     "settings": [
-      {
-        "id": "autoApply",
-        "type": "boolean",
-        "label": "自动改写",
-        "description": "关闭时只显示消息底部的“修改正文”按钮；开启后最终叙事正文会自动经过 Revnovel 改写。",
-        "group": "行为",
-        "suggestedOrder": 40,
-        "scope": "global",
-        "default": false,
-        "saveMode": "manual"
-      },
       {
         "id": "chunkChars",
         "type": "number",
@@ -172,9 +161,45 @@
       "runtime": "server",
       "entry": "./server.js",
       "capabilities": {
-        "narrative.postprocess": true,
+        "narrative.read": true,
+        "narrative.write": true,
         "connections.use": true,
         "network.fetch": true
+      },
+      "contributes": {
+        "rpc": [
+          {
+            "name": "revnovel.narrative-rewriter.rewriteNode"
+          }
+        ]
+      }
+    },
+    {
+      "id": "client",
+      "runtime": "client",
+      "entry": "./client.js",
+      "capabilities": {
+        "ui.notify": true
+      },
+      "contributes": {
+        "commands": [
+          {
+            "id": "revnovel.rewrite-message",
+            "title": "Revnovel 修改正文",
+            "icon": "sparkles"
+          }
+        ],
+        "actions": [
+          {
+            "commandId": "revnovel.rewrite-message",
+            "surface": "narrative.message.actions",
+            "suggestedOrder": 100,
+            "when": {
+              "active": "timeline",
+              "messageRole": "assistant"
+            }
+          }
+        ]
       }
     }
   ]

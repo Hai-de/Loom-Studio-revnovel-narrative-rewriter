@@ -18,7 +18,6 @@ const LEADING_CHATTER_PATTERNS = [
 ]
 
 const DEFAULTS = {
-  autoApply: false,
   timeoutMs: 300_000,
   idleTimeoutMs: 120_000,
   chunkChars: MAX_CHUNK_CHARS,
@@ -52,32 +51,66 @@ class RevnovelTimeoutError extends RevnovelRequestError {
   }
 }
 
+export const REWRITE_RPC_NAME = 'revnovel.narrative-rewriter.rewriteNode'
+
 export async function activate(ctx) {
   const logger = ctx.logger.child('rewrite')
   const modelCache = new Map()
-  ctx.narrative.registerPostprocessor({
-    id: 'revnovel.narrative-rewriter/rewrite',
-    label: '修改正文',
-    description: '单独使用工具处理当前叙事正文',
-    orderIndex: 100,
-    async process(input) {
+  ctx.rpc.register(REWRITE_RPC_NAME, async params => {
+    const request = parseRewriteRequest(params)
+    return await rewriteNarrativeNode(ctx, logger, modelCache, request)
+  })
+}
+
+function parseRewriteRequest(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Revnovel rewrite request must include timelineId, branchId, and nodeId')
+  }
+  const input = value
+  const timelineId = typeof input.timelineId === 'string' ? input.timelineId.trim() : ''
+  const branchId = typeof input.branchId === 'string' ? input.branchId.trim() : ''
+  const nodeId = typeof input.nodeId === 'string' ? input.nodeId.trim() : ''
+  if (!timelineId || !branchId || !nodeId) {
+    throw new Error('Revnovel rewrite request must include timelineId, branchId, and nodeId')
+  }
+  return { timelineId, branchId, nodeId }
+}
+
+async function rewriteNarrativeNode(ctx, logger, modelCache, request) {
+  return await ctx.timeline.run(
+    { scope: 'timeline', timelineId: request.timelineId, branchId: request.branchId },
+    async execution => {
+      const signal = execution.signal ?? ctx.lifecycle?.signal
       const settings = await readSettings(ctx)
-      if (input.mode === 'automatic' && !settings.autoApply) return undefined
-      const inputChars = countChars(input.text)
+      const headSnapshot = await ctx.narrative.read({
+        selection: { kind: 'tail', count: 1 },
+        maxNodes: 1,
+      })
+      const headNode = headSnapshot.nodes.at(-1)
+      if (!headNode) throw new Error('当前叙事分支为空，无法改写正文')
+
+      const targetSnapshot = await ctx.narrative.read({
+        selection: { kind: 'tail', count: 1, throughNodeId: request.nodeId },
+        maxNodes: 1,
+      })
+      const targetNode = targetSnapshot.nodes.find(node => node.id === request.nodeId)
+      if (!targetNode) throw new Error('目标叙事节点不存在或不在当前分支')
+
+      const inputChars = countChars(targetNode.content)
       if (inputChars > settings.maxChars) {
-        return skipRewrite(input, `正文超过 ${settings.maxChars} 字符，已跳过 Revnovel 改写`, 'too_long', logger, inputChars)
+        rejectRewrite(`正文超过 ${settings.maxChars} 字符，已拒绝 Revnovel 改写`, 'too_long', logger, inputChars, request.nodeId)
       }
       if (inputChars < MIN_REWRITE_CHARS) {
-        return skipRewrite(input, `正文不足 ${MIN_REWRITE_CHARS} 字，已跳过 Revnovel 改写`, 'too_short', logger, inputChars)
+        rejectRewrite(`正文不足 ${MIN_REWRITE_CHARS} 字，已拒绝 Revnovel 改写`, 'too_short', logger, inputChars, request.nodeId)
       }
-      const plan = buildRewritePlan(input.text, settings)
+      const plan = buildRewritePlan(targetNode.content, settings)
       if (plan.jobs.length === 0) {
-        return skipRewrite(
-          input,
-          `可改写的纯正文不足 ${MIN_REWRITE_CHARS} 字，已跳过 Revnovel 改写`,
+        rejectRewrite(
+          `可改写的纯正文不足 ${MIN_REWRITE_CHARS} 字，已拒绝 Revnovel 改写`,
           'insufficient_prose',
           logger,
           inputChars,
+          request.nodeId,
         )
       }
 
@@ -94,12 +127,12 @@ export async function activate(ctx) {
               baseUrl,
               model,
               fetch: networkFetch,
-              userSignal: input.signal,
+              userSignal: signal,
               timeoutMs: settings.timeoutMs,
               idleTimeoutMs: settings.idleTimeoutMs,
               modelCache,
               logger,
-              mode: input.mode,
+              mode: 'manual',
             })
           }
           return await rewriteInChunks({
@@ -108,42 +141,52 @@ export async function activate(ctx) {
             baseUrl,
             model,
             fetch: networkFetch,
-            mode: input.mode,
+            mode: 'manual',
             timeoutMs: settings.timeoutMs,
             idleTimeoutMs: settings.idleTimeoutMs,
             chunkChars: settings.chunkChars,
             chunkConcurrency: settings.chunkConcurrency,
             retryCount: settings.retryCount,
             protectMarkup: settings.protectMarkup,
-            signal: input.signal,
+            signal,
             logger,
-            reportProgress: input.reportProgress,
           })
         })
         if (!rewritten.trim()) throw new Error('Revnovel 返回了空正文')
+        const edited = await ctx.narrative.editNode({
+          nodeId: request.nodeId,
+          expectedHeadNodeId: headNode.id,
+          expectedRaw: targetNode.content,
+          content: rewritten,
+        })
+        const outputChars = countChars(rewritten)
         logger.log('info', 'Revnovel rewrite completed', {
           event: 'revnovel.rewrite.completed',
-          data: { mode: input.mode, inputChars, outputChars: countChars(rewritten) },
+          data: { mode: 'manual', nodeId: request.nodeId, inputChars, outputChars },
         })
-        return { text: rewritten }
+        return {
+          nodeId: request.nodeId,
+          headNodeId: edited.headNodeId,
+          changesetId: edited.changesetId,
+          inputChars,
+          outputChars,
+        }
       } catch (error) {
         logger.log('error', 'Revnovel rewrite failed', {
           event: 'revnovel.rewrite.failed',
-          data: { mode: input.mode, inputChars, error: errorMessage(error) },
+          data: { mode: 'manual', nodeId: request.nodeId, inputChars, error: errorMessage(error) },
         })
-        if (input.signal?.aborted || input.mode === 'manual') throw error
-        return { text: input.text, diagnostics: [{ message: `Revnovel 改写失败，已保留原文：${errorMessage(error)}` }] }
+        throw error
       }
     },
-  })
+  )
 }
 
-function skipRewrite(input, message, reason, logger, inputChars) {
+function rejectRewrite(message, reason, logger, inputChars, nodeId) {
   logger.log('warn', 'Revnovel rewrite skipped', {
     event: 'revnovel.rewrite.skipped',
-    data: { mode: input.mode, inputChars, reason },
+    data: { mode: 'manual', nodeId, inputChars, reason },
   })
-  if (input.mode === 'automatic') return { text: input.text, diagnostics: [{ message }] }
   throw new Error(message)
 }
 
@@ -155,7 +198,6 @@ async function readSettings(ctx) {
   }
   const timeoutMs = clampNumber(values.timeoutMs, DEFAULTS.timeoutMs, 30_000, 600_000, true)
   return {
-    autoApply: values.autoApply === true,
     timeoutMs,
     idleTimeoutMs: clampNumber(values.idleTimeoutMs, DEFAULTS.idleTimeoutMs, 15_000, 300_000, true),
     chunkChars: clampNumber(values.chunkChars, DEFAULTS.chunkChars, MIN_CHUNK_CHARS, MAX_REWRITE_CHARS, true),
@@ -1235,6 +1277,7 @@ function errorMessage(error) {
 }
 
 export const __testing = {
+  REWRITE_RPC_NAME,
   MAX_CHUNK_CHARS,
   MIN_REWRITE_CHARS,
   MAX_REWRITE_CHARS,
